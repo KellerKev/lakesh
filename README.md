@@ -722,6 +722,13 @@ response says which applied** via `enforced`:
   `enforced` and `elapsed_s` are reported per call rather than promised
   up front.
 
+Python backends get both mechanisms too: the source's own statement
+timeout is set when the session opens (`ALTER SESSION SET
+STATEMENT_TIMEOUT_IN_SECONDS` on Snowflake, `statement_timeout` on
+Postgres), and the deadline cancels through whatever the driver offers —
+`abort_query` on snowflake-connector, `cancel()` on psycopg, `interrupt()`
+on python-duckdb (hard: a 1s deadline lands at 1.0s).
+
 Timeout errors carry `error_type: "timeout"` so a model can branch on
 them rather than pattern-match the message.
 
@@ -936,7 +943,12 @@ DuckDB's own `read_text('/etc/hosts')` refused, a `PUT` still reached the
 driver and opened the local path — the ADBC driver is `dlopen`ed outside
 DuckDB's filesystem layer. The sandbox binds lakesh's engine; the
 allow-list binds the upload. `PUT`, `GET` and `REMOVE` are also writes to
-the gate, so a read-only session refuses them; `LIST` is a read.
+the gate, so a read-only session refuses them — from the CLI's
+`stage put`/`stage rm` as well as the MCP tools; `LIST` is a read.
+
+Stage targets are interpolated into the statement, so they are checked
+against an allowlist (`@` followed by letters, digits and `_ $ . ~ % / = + -`)
+for every operation — `put`, `list`, `rm` and `load` — rather than escaped.
 
 #### Loading a staged file
 
@@ -964,6 +976,11 @@ Three deliberate limits:
 - **The table name is validated, not escaped.** A table name cannot be a
   bound parameter, so anything that is not `table`, `schema.table` or
   `db.schema.table` is refused.
+- **The file format must be `KEY=value` options.** It lands inside
+  `FILE_FORMAT=( … )`, so text that closed the parenthesis could append
+  COPY options of its own (`TYPE=CSV) PURGE=TRUE --` would delete the
+  staged files). Strings and lists are fine —
+  `FIELD_DELIMITER=',' NULL_IF=('NULL', '')` — anything else is refused.
 
 The row count is reported from a before/after `count(*)` rather than the
 statement's own output, for the same reason uploads are verified by
@@ -1327,7 +1344,19 @@ also catches a write smuggled inside a CTE or after a semicolon —
 `WITH x AS (INSERT …) SELECT * FROM x` and `SELECT 1; DROP TABLE t` both
 pass the leading-keyword check that guards writes otherwise. `ATTACH`,
 `COPY` and `INSTALL` count as writes: a read-only session that can attach
-a writable database is not read-only in any useful sense.
+a writable database is not read-only in any useful sense. So do
+`EXPLAIN ANALYZE <write>` (the engine runs the statement to profile it)
+and `SELECT … INTO` (a new table on Postgres, a file on MySQL).
+
+The check reads each statement **the way every engine family would** —
+Postgres, DuckDB, Snowflake, MySQL/BigQuery — and refuses if any reading
+shows a write. Engines disagree about where strings and comments end
+(`#` is a comment on MySQL but XOR on Postgres; `\'` escapes a quote on
+Snowflake but not on Postgres; Snowflake has `//` comments; Postgres
+nests `/* */`), and each disagreement used to be a place to hide a
+`DROP` inside what the check took for a string. The cost is the
+occasional refusal of an odd-but-harmless read, which is the right
+direction for a safety check.
 
 #### Read-only also blocks local files
 
@@ -1344,6 +1373,14 @@ filesystem layer), and HTTP/S3 through httpfs — an HTTP read fails with a
 network error, not a permission error. What stops working is local
 files, including the local-Parquet join. Use `--allow-local-files` (or
 `LAKESH_ALLOW_LOCAL_FILES=1`) if you need them.
+
+The python `duckdb` and `pyiceberg` backends are sandboxed the same way —
+both run SQL in a local DuckDB (pyiceberg's own Arrow reads are
+unaffected). Backends that execute on a remote engine (`snowflake`,
+`postgres`) have no local engine to lock, and `session_status` says
+"not applicable" for them rather than claiming a block. It also honours
+`LAKESH_ALLOW_LOCAL_FILES` and the profile's own `read_only`, so what it
+reports is what the connection actually does.
 
 Two cases skip the sandbox automatically and say so: a DuckLake profile
 whose `data_path` is a local directory, and an Iceberg warehouse on a
