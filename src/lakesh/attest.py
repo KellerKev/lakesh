@@ -180,10 +180,27 @@ def _from_file(path: str) -> str:
     return resolved.read_text()
 
 
+# Successful keychain reads, for the life of the process. Each read is a
+# `security`/`secret-tool` subprocess (up to 15s, possibly a GUI prompt),
+# and the key is needed on every config load (to scrub it from errors) and
+# every minted proof — without this, one MCP tool call spawned three or
+# more lookups. Process lifetime is session lifetime here (see guard.py),
+# so a key rotated mid-session is picked up by the next session.
+_KEYCHAIN_CACHE: dict[str, str] = {}
+
+
 def _from_keychain(name: str) -> str:
     """The OS keychain — the only source an agent with shell access
     cannot simply `cat`, and therefore the only one that meaningfully
     separates an agent from a human key on a shared machine."""
+    cached = _KEYCHAIN_CACHE.get(name)
+    if cached is not None:
+        return cached
+    _KEYCHAIN_CACHE[name] = value = _read_keychain(name)
+    return value
+
+
+def _read_keychain(name: str) -> str:
     if sys.platform == "darwin":
         cmd = ["security", "find-generic-password", "-s", name, "-w"]
     else:

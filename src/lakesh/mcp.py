@@ -156,8 +156,22 @@ def _metadata(sess):
 def _lit(value: str) -> str:
     """Single-quoted SQL literal. `adbc_scan` takes the statement as one
     string, so values interpolated into it are escaped rather than
-    bound — this is the escaping."""
-    return "'" + str(value).replace("'", "''") + "'"
+    bound — this is the escaping.
+
+    A backslash is refused outright. Doubling the quote is correct on
+    DuckDB and Postgres, but Snowflake reads `\\'` inside a literal as an
+    escaped quote, so `x\\' UNION SELECT …` ends the literal early there
+    and nowhere else: caller-supplied namespace/table names became SQL.
+    No single escaping is right on every engine, and a backslash in a
+    schema or table name is vanishingly rare, so refusing is the honest
+    fix (`search_objects` already rejects them for the same reason).
+    """
+    text = str(value)
+    if "\\" in text:
+        raise ConfigError(
+            f"name may not contain a backslash: {text[:60]!r} — literal "
+            f"escaping differs across sources, so it cannot be sent safely")
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _not_system_schemas(column: str) -> str:
@@ -340,11 +354,21 @@ def _paginate(sql: str, limit: int, offset: int,
     # LIMIT is `limit + 1`, matching the caller's fetch: the extra row is
     # the sentinel that makes `has_more` exact. Capping the SQL at
     # `limit` instead makes every full page look like the last one.
-    return (
-        f"SELECT * FROM ({sql}) AS _lakesh_page "
-        f"LIMIT {int(limit) + 1} OFFSET {int(offset)}",
-        True,
-    )
+    #
+    # The spelling comes from the dialect: an engine registered as ANSI
+    # (Trino wants OFFSET…LIMIT, SQL Server has no LIMIT) gets None and is
+    # paged client-side rather than sent a statement it may reject.
+    dialect = _dialect.for_profile(prof) if prof is not None else None
+    if dialect is None:
+        return (
+            f"SELECT * FROM ({sql}) AS _lakesh_page "
+            f"LIMIT {int(limit) + 1} OFFSET {int(offset)}",
+            True,
+        )
+    paged = _dialect.page_sql(dialect, sql, int(limit) + 1, int(offset))
+    if paged is None:
+        return sql, False
+    return paged, True
 
 
 # --------------------------------------------------------------------------
@@ -576,23 +600,57 @@ def session_status(profile: str = "") -> str:
     otherwise means believing a policy applies when it does not. Omit
     `profile` and no connection is opened.
     """
-    restriction = guard.SESSION.effective()
+    prof = None
+    if profile:
+        try:
+            prof = _load_or_raise().get(profile)
+        except ConfigError as e:
+            return _error(e)
+    # With a profile, its own read_only counts too — effective() with no
+    # profile reported "unrestricted" for a read_only profile.
+    restriction = guard.SESSION.effective(prof)
     out = {
         "restriction": restriction.as_dict(),
         "summary": restriction.describe(),
         "writes_enabled_by_env": _writes_enabled(),
         "masking": {"mode": _SESSION_MASK["mode"], "relaxable": False},
-        "sandbox": {
-            # A sandbox you believe is on but isn't is worse than none,
-            # so report the skip reason rather than just a boolean.
-            "local_files_blocked": restriction.read_only and not _duck.ALLOW_LOCAL_FILES,
-            "skipped_because": _duck.LAST_SANDBOX_SKIP,
-        },
+        "sandbox": _sandbox_status(prof),
         "caller": _duck.CALLER,
     }
-    if profile:
+    if prof is not None:
         out["source_session"] = _source_session(profile)
     return json.dumps(out, default=str)
+
+
+# Python backends whose queries run in a local DuckDB, and so can reach
+# local files unless sandboxed. The others (snowflake, postgres, custom)
+# execute on the remote engine, where the local sandbox has no meaning.
+_LOCAL_DUCKDB_BACKENDS = ("duckdb", "pyiceberg")
+
+
+def _sandbox_status(prof: Profile | None) -> dict:
+    """Whether local files are actually blocked — computed the way the
+    connection code decides it, not re-derived.
+
+    A sandbox you believe is on but isn't is worse than none, so this
+    mirrors `duck.sandbox_wanted` (which honours LAKESH_ALLOW_LOCAL_FILES
+    and the profile's read_only) and reports the skip reason rather than
+    a bare boolean.
+    """
+    if prof is not None and prof.type == "python" \
+            and prof.backend not in _LOCAL_DUCKDB_BACKENDS:
+        return {
+            "local_files_blocked": None,
+            "skipped_because": (
+                f"not applicable: backend {prof.backend!r} runs queries on "
+                f"the remote engine, not a local DuckDB"),
+        }
+    wanted = _duck.sandbox_wanted(prof)
+    if not wanted:
+        return {"local_files_blocked": False, "skipped_because": None}
+    skip = _duck.needs_local_files(prof) if prof is not None \
+        else _duck.LAST_SANDBOX_SKIP
+    return {"local_files_blocked": skip is None, "skipped_because": skip}
 
 
 def _is_snowflake_profile(p: Profile) -> bool:

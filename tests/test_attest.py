@@ -379,3 +379,17 @@ def test_the_keys_table_precedes_the_function_that_reads_it():
     sql = attest.snowflake_hmac_sql("G", "k", "s", "human")
     assert sql.index("CREATE TABLE IF NOT EXISTS G.KEYS") < sql.index(
         "FUNCTION G.ATTESTED_CALLER")
+
+
+def test_keychain_reads_are_cached_for_the_process(monkeypatch):
+    """Each read is a subprocess (up to 15s); one MCP call used to spawn
+    three or more."""
+    from lakesh import attest
+
+    calls = []
+    monkeypatch.setattr(attest, "_KEYCHAIN_CACHE", {})
+    monkeypatch.setattr(attest, "_read_keychain",
+                        lambda name: calls.append(name) or "secret-value")
+    assert attest._from_keychain("svc") == "secret-value"
+    assert attest._from_keychain("svc") == "secret-value"
+    assert calls == ["svc"]

@@ -393,3 +393,59 @@ def test_file_transfer_is_a_deliberate_write(sql, verb):
 
 def test_listing_a_stage_stays_a_read():
     assert blocks_write("LIST @~/stage") is None
+
+
+# --------------------------------------------------------------------------
+# bypasses found in review: the gate must lex a statement the way the
+# ENGINE does. Each of these was a statement the gate passed and the
+# engine ran as a write.
+
+@pytest.mark.parametrize("sql", [
+    # a quote inside a dollar body opened a fake string over the DROP
+    "SELECT $$ ' $$; DROP TABLE t; -- '",
+    "SELECT $a$ ' $a$; DROP TABLE t; -- '",
+    # Postgres: # is XOR, not a comment
+    "SELECT 1 # 2; DROP TABLE t",
+    # Snowflake: \' is an escaped quote
+    "SELECT '\\'' ; DROP TABLE t; --'",
+    # Snowflake: // is a line comment
+    "SELECT 1 // '\n; DROP TABLE t; -- '",
+    # Postgres nests block comments
+    "/* /* */ ' */ ; DROP TABLE t; -- '",
+    # MySQL/BigQuery: backslash escapes inside double quotes
+    'SELECT "a\\" ; DROP TABLE t; --"',
+])
+def test_lexer_disagreements_cannot_hide_a_write(sql):
+    assert blocks_write(sql) == "DROP"
+
+
+@pytest.mark.parametrize("sql", [
+    "EXPLAIN ANALYZE DELETE FROM lake.s.orders",
+    "explain analyse update t set a = 1",
+    "EXPLAIN ANALYZE VERBOSE INSERT INTO t VALUES (1)",
+])
+def test_explain_analyze_runs_its_statement_so_dml_is_a_write(sql):
+    assert blocks_write(sql) in ("DELETE", "UPDATE", "INSERT")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * INTO newtab FROM t",            # Postgres: creates a table
+    "SELECT 1 INTO OUTFILE '/tmp/x'",         # MySQL: writes a file
+])
+def test_select_into_is_a_write(sql):
+    assert blocks_write(sql) == "SELECT INTO"
+
+
+@pytest.mark.parametrize("sql", [
+    "EXPLAIN SELECT 1",
+    "EXPLAIN ANALYZE SELECT * FROM t",
+    "EXPLAIN DELETE FROM t",                  # plans only, does not run
+    "SELECT $$ hello $$",
+    "SELECT a // 2 FROM t",
+    "SELECT path FROM t WHERE path = 'C:\\temp\\'",
+    "SELECT e'\\n' AS nl",
+    'SELECT "into" FROM t',
+    "SELECT * FROM t WHERE a = 'x' -- it's fine",
+])
+def test_ordinary_reads_still_pass_every_lexer(sql):
+    assert blocks_write(sql) is None

@@ -249,3 +249,29 @@ uri    = "{SF_DSN}"
     out = lakesh_mcp.search_objects("revenue", all_profiles=True)
     assert PAT not in out
     assert "snowflake" in out          # still names the profile that failed
+
+
+# --------------------------------------------------------------------------
+# gosnowflake DSNs whose tokens used to come back unmasked
+
+@pytest.mark.parametrize("dsn, token", [
+    ("ME:abcDEF123==@acct", "abcDEF123=="),            # base64 '=' padding
+    ("ME:PAT12345@acct?role=R", "PAT12345"),           # ?params
+    ("ME:ab/cd1234@acct", "ab/cd1234"),                # '/' in the token
+    ("me@corp.com:PAT/x==@acct/db/sch?warehouse=W", "PAT/x=="),
+])
+def test_bare_dsn_tokens_are_masked_and_scrubbable(dsn, token):
+    assert token not in redact_uri(dsn)
+    assert uri_password(dsn) == token
+
+
+def test_query_param_secrets_reach_the_scrub_list():
+    prof = Profile(name="p", type="adbc", driver="postgresql",
+                   uri="postgresql://host/db?password=s3cretvalue")
+    assert "s3cretvalue" in profile_secrets(prof)
+    assert "s3cretvalue" not in redact_uri(prof.uri)
+
+
+def test_libpq_dsn_still_detected():
+    assert redact_uri("dbname=lake host=/tmp password=hunter2") == \
+        "dbname=lake host=/tmp password=***"

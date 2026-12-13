@@ -33,6 +33,8 @@ prefix test on the unresolved string and reads `/etc/passwd`.
 """
 from __future__ import annotations
 
+import re
+
 import stat
 from pathlib import Path
 
@@ -175,6 +177,7 @@ def upload(profile: Profile, local: str, target: str) -> dict:
     successful status does not mean files moved either.
     """
     ops = _ops_or_raise(profile)
+    target = _valid_stage(target)
     path = resolve_upload_path(profile, local)
     size = path.stat().st_size
 
@@ -205,12 +208,14 @@ def upload(profile: Profile, local: str, target: str) -> dict:
 
 def listing(profile: Profile, target: str) -> list[dict]:
     ops = _ops_or_raise(profile)
+    target = _valid_stage(target)
     columns, rows = _run(profile, ops.list(target))
     return [dict(zip(columns, row)) for row in rows]
 
 
 def remove(profile: Profile, target: str) -> dict:
     ops = _ops_or_raise(profile)
+    target = _valid_stage(target)
     before = len(listing(profile, target))
     _run(profile, ops.remove(target))
     after = len(listing(profile, target))
@@ -246,8 +251,16 @@ def _valid_table(name: str) -> str:
     return cleaned
 
 
+# What a stage reference may contain: `@~/path`, `@%table/path`,
+# `@db.schema.stage/path/file.csv`. An allowlist rather than a denylist —
+# the target is interpolated into PUT/LIST/REMOVE/COPY as text, so any
+# character not on it (space, paren, quote, semicolon) is refused rather
+# than escaped.
+_STAGE_RE = re.compile(r"^@[A-Za-z0-9_$.~%/=+\-]*$")
+
+
 def _valid_stage(target: str) -> str:
-    """A stage reference, not a table.
+    """A stage reference, not a table — and safe to interpolate.
 
     Guards the direction: `COPY INTO t FROM @s` loads, `COPY INTO @s FROM t`
     unloads. Only the first is built here, and requiring the source to
@@ -260,9 +273,48 @@ def _valid_stage(target: str) -> str:
             f"e.g. @~/exports. lakesh loads FROM a stage INTO a table; the "
             f"unload direction is not supported."
         )
-    if any(c in cleaned for c in "'\";"):
-        raise StagingError(f"{target!r} contains characters not valid in a stage path")
+    if not _STAGE_RE.match(cleaned):
+        raise StagingError(
+            f"{target!r} contains characters not valid in a stage path "
+            f"(allowed: letters, digits and _ $ . ~ % / = + -)")
     return cleaned
+
+
+# One `KEY = value` file-format option. A value is a bare word/number, a
+# quoted string (Snowflake rules: '' and backslash escapes), or a
+# parenthesised list of strings — `NULL_IF = ('NULL', '')`.
+_FMT_STRING = r"'(?:[^'\\]|\\.|'')*'"
+_FMT_OPTION_RE = re.compile(
+    r"\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"
+    r"[A-Za-z0-9_.$\-]+"
+    rf"|{_FMT_STRING}"
+    rf"|\(\s*(?:{_FMT_STRING}(?:\s*,\s*{_FMT_STRING})*)?\s*\)"
+    r")\s*,?",
+    re.DOTALL,
+)
+
+
+def _valid_file_format(fmt: str) -> str:
+    """An inline file format made only of `KEY = value` options, or raise.
+
+    It is interpolated into `COPY INTO … FILE_FORMAT=( {fmt} )`, so text
+    that closes the parenthesis could append COPY options of its own —
+    `TYPE=CSV) PURGE=TRUE ON_ERROR=CONTINUE --` deletes the staged files
+    and skips bad rows. Parsing the whole value as options leaves no room
+    for that.
+    """
+    text = str(fmt).strip()
+    pos = 0
+    while pos < len(text):
+        m = _FMT_OPTION_RE.match(text, pos)
+        if not m or m.end() == pos:
+            raise StagingError(
+                f"file format {fmt!r} is not a list of KEY=value options "
+                f"(e.g. TYPE=CSV SKIP_HEADER=1 FIELD_DELIMITER=',')")
+        pos = m.end()
+    if not text:
+        raise StagingError("file format is empty")
+    return text
 
 
 def load(
@@ -284,7 +336,8 @@ def load(
         )
     table = _valid_table(table)
     target = _valid_stage(target)
-    fmt = file_format or getattr(profile, "file_format", "") or ops.default_format
+    fmt = _valid_file_format(
+        file_format or getattr(profile, "file_format", "") or ops.default_format)
 
     if create:
         named = getattr(profile, "infer_file_format", "") or ""

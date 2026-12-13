@@ -319,7 +319,9 @@ _SNOWFLAKE = Dialect(
     ilike=True,
     explain="EXPLAIN USING JSON {sql}",
     statement_timeout=lambda s: (
-        f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(s)}"),
+        # Rounded UP and at least 1: Snowflake reads 0 as "no timeout", so
+        # int(0.5) would have silently disabled a sub-second deadline.
+        f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {max(1, -int(-s // 1))}"),
     # Deliberately empty. Snowflake exposes no way to know whether a
     # procedure writes, so only the operator's allow-list applies.
     read_procedures=frozenset(),

@@ -241,18 +241,44 @@ class DBAPISession:
         self._conn = conn
         self.profile = profile
         self.dialect_name = dialect_name
+        self._active: Any = None          # the cursor running right now
 
     queries_source_directly = True
 
     def execute(self, sql: str, params: list | None = None) -> Cursor:
         cur = self._conn.cursor()
+        self._active = cur
         cur.execute(sql, params) if params else cur.execute(sql)
         return cur
+
+    def arm_timeout(self, seconds: float | None) -> bool:
+        """Set the source's own statement timeout, where it has one.
+
+        The deadline thread can only ask a driver to cancel, and some
+        cannot (snowflake-connector has no connection-level cancel), so
+        the source-side timeout is what actually bounds a runaway query.
+        Returns whether one was armed.
+        """
+        from . import dialect as _dialect
+
+        if not seconds:
+            return False
+        sql = _dialect.timeout_sql(_dialect.for_profile(self.profile), seconds)
+        if not sql:
+            return False
+        try:
+            cur = self._conn.cursor()
+            cur.execute(sql)
+            cur.close()
+            return True
+        except Exception:
+            return False
 
     def run(self, sql: str) -> tuple[list[str], list[tuple]]:
         from . import guard
 
         cur = self._conn.cursor()
+        self._active = cur
         try:
             cur.execute(sql)
             if guard.is_read_only(sql):
@@ -272,16 +298,33 @@ class DBAPISession:
                 pass
 
     def cancel(self) -> None:
-        # DB-API does not standardise cancellation; try the common
-        # spellings and give up quietly if none exist.
-        for target in (self._conn, ):
-            fn = getattr(target, "cancel", None)
-            if callable(fn):
-                try:
-                    fn()
-                    return
-                except Exception:
-                    pass
+        # DB-API does not standardise cancellation, so try each driver's
+        # spelling, most specific first. Cursor-level comes first because
+        # python-duckdb's `cursor()` is a separate duplicate connection —
+        # interrupting the parent leaves the running statement alone
+        # (measured: a 1s deadline ran 75s). snowflake-connector has no
+        # connection-level cancel at all, only `cursor.abort_query(qid)`;
+        # psycopg cancels on the connection. Give up quietly if none
+        # apply — the source-side timeout from `arm_timeout` is the
+        # backstop.
+        cur = self._active
+        attempts = []
+        if cur is not None:
+            attempts += [
+                lambda: cur.abort_query(cur.sfqid),   # snowflake-connector
+                lambda: cur.interrupt(),              # python-duckdb
+                lambda: cur.cancel(),                 # generic
+            ]
+        attempts += [
+            lambda: self._conn.cancel(),              # psycopg
+            lambda: self._conn.interrupt(),
+        ]
+        for attempt in attempts:
+            try:
+                attempt()
+                return
+            except Exception:
+                continue
 
     def close(self) -> None:
         try:
@@ -328,6 +371,11 @@ def _duckdb_backend(profile: Profile, *, caller: str | None = None):
     rather than short-cutting through `DuckSession`.
     """
     con = duckdb.connect(profile.options.get("database", ":memory:"))
+    # A full DuckDB engine: read_text('/etc/passwd') works unless the same
+    # sandbox the attached path applies is applied here. Measured: an
+    # already-open database file stays readable once it is on.
+    from . import duck as _duck
+    _duck._sandbox(con, profile)
     return con
 
 
@@ -464,6 +512,11 @@ class PyicebergSession:
 
         self.dialect_name = _dialect.for_profile(profile).name
         self._con = duckdb.connect(":memory:")
+        # The data arrives as Arrow via pyiceberg (its own I/O, not
+        # DuckDB's), so the local-file sandbox costs nothing here and
+        # closes read_text()/read_csv() on the caller's machine.
+        from . import duck as _duck
+        _duck._sandbox(self._con, profile)
         self._registered: set[str] = set()
         self._md = _PyicebergMetadata(catalog)
 
@@ -591,7 +644,9 @@ def _resolve_backend(name: str):
     )
 
 
-def _open_python_session(profile: Profile, *, caller: str | None) -> Session:
+def _open_python_session(
+    profile: Profile, *, caller: str | None, timeout_s: float | None = None,
+) -> Session:
     from . import dialect as _dialect
 
     factory = _resolve_backend(profile.backend)
@@ -599,10 +654,15 @@ def _open_python_session(profile: Profile, *, caller: str | None) -> Session:
     # A factory may return a ready Session (full custom control) or a bare
     # DB-API connection for lakesh to wrap.
     if hasattr(obj, "run") and hasattr(obj, "dialect_name"):
+        arm = getattr(obj, "arm_timeout", None)
+        if timeout_s and callable(arm):
+            arm(timeout_s)
         return obj
-    return DBAPISession(
+    session = DBAPISession(
         obj, profile, dialect_name=_dialect.for_profile(profile).name
     )
+    session.arm_timeout(timeout_s)
+    return session
 
 
 # --------------------------------------------------------------------------
@@ -634,7 +694,7 @@ def open_session(
                 f"profile {profile.name!r}: --native is an ADBC concept and "
                 f"does not apply to a python backend"
             )
-        return _open_python_session(profile, caller=caller)
+        return _open_python_session(profile, caller=caller, timeout_s=timeout_s)
 
     want_native = (profile.type == "adbc") if native is None else native
     if want_native:

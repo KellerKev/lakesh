@@ -343,3 +343,82 @@ def test_an_engine_without_load_refuses(tmp_path):
     with pytest.raises(staging.StagingError) as e:
         staging.load(pg, "t", "@~/x")
     assert "no file staging" in str(e.value)
+
+
+# --------------------------------------------------------------------------
+# review findings: the file format and every stage target are interpolated
+# into Snowflake statements, so both are validated, not trusted.
+
+@pytest.mark.parametrize("fmt", [
+    "TYPE=CSV) PURGE=TRUE ON_ERROR=CONTINUE --",    # closes FILE_FORMAT=( … )
+    "TYPE=CSV FIELD_DELIMITER='\\'' ) PURGE=TRUE --'",  # Snowflake \' escape
+    "TYPE=CSV; DROP TABLE t",
+    "TYPE=CSV /* x */",
+])
+def test_a_file_format_that_escapes_its_parentheses_is_refused(tmp_path, monkeypatch, fmt):
+    from lakesh import staging
+
+    monkeypatch.setattr(staging, "_run", lambda p, sql: pytest.fail(f"ran: {sql}"))
+    with pytest.raises(staging.StagingError, match="KEY=value"):
+        staging.load(_sf(tmp_path), "t", "@~/x", file_format=fmt)
+
+
+@pytest.mark.parametrize("fmt", [
+    "TYPE=CSV SKIP_HEADER=1",
+    "TYPE=CSV FIELD_DELIMITER=',' NULL_IF=('NULL', '')",
+    "TYPE = PARQUET",
+    "FORMAT_NAME = db.fmts.csv_fmt",
+    "FIELD_DELIMITER='\\t'",
+])
+def test_ordinary_file_formats_are_accepted(fmt):
+    from lakesh.staging import _valid_file_format
+
+    assert _valid_file_format(fmt) == fmt
+
+
+@pytest.mark.parametrize("op", ["listing", "remove"])
+@pytest.mark.parametrize("target", ["@~ ; REMOVE @x", "@s FILE_FORMAT=(", "@~/a b", "stage"])
+def test_list_and_remove_validate_their_target(tmp_path, monkeypatch, op, target):
+    from lakesh import staging
+
+    monkeypatch.setattr(staging, "_run", lambda p, sql: pytest.fail(f"ran: {sql}"))
+    with pytest.raises(staging.StagingError):
+        getattr(staging, op)(_sf(tmp_path), target)
+
+
+def test_upload_validates_its_target(tmp_path, monkeypatch):
+    from lakesh import staging
+
+    (tmp_path / "f.csv").write_text("a\n1\n")
+    monkeypatch.setattr(staging, "_run", lambda p, sql: pytest.fail(f"ran: {sql}"))
+    with pytest.raises(staging.StagingError):
+        staging.upload(_sf(tmp_path), str(tmp_path / "f.csv"), "@~ OVERWRITE=FALSE; x")
+
+
+@pytest.mark.parametrize("argv", [
+    ["stage", "rm", "@~", "-p", "s"],
+    ["stage", "put", "f.csv", "@~/x", "-p", "s"],
+])
+def test_cli_stage_writes_respect_read_only(tmp_path, monkeypatch, argv):
+    """The MCP stage tools refused these in a read-only session; the CLI
+    let them straight through."""
+    from typer.testing import CliRunner
+    from lakesh import guard, staging
+    from lakesh.cli import app
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"""
+default = "s"
+[profiles.s]
+type      = "adbc"
+driver    = "snowflake"
+uri       = "x"
+read_only = true
+upload_roots = ["{tmp_path}"]
+""")
+    monkeypatch.setenv("LAKESH_CONFIG", str(cfg))
+    monkeypatch.setattr(staging, "_run", lambda p, sql: pytest.fail(f"ran: {sql}"))
+    guard.SESSION.reset_for_tests()
+    result = CliRunner().invoke(app, argv)
+    assert result.exit_code == 2
+    assert "read-only" in result.output

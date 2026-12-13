@@ -41,21 +41,35 @@ def redact_option(key: str, value: str) -> str:
     return MASK if SECRET_OPTION_RE.search(key) else value
 
 
-def _split_authority(uri: str) -> tuple[str, str, str, str]:
-    """(scheme_with_sep, authority, tail, whole_had_scheme).
+def _split_userinfo(uri: str) -> tuple[str, str | None, str]:
+    """(scheme_with_sep, userinfo or None, host_and_tail).
 
     Handles both `scheme://…` URIs and bare DSNs like the gosnowflake
-    `USER:PAT@ACCOUNT`, which carry no scheme at all.
+    `USER:PAT@ACCOUNT/db?role=R`, which carry no scheme at all.
+
+    The userinfo ends at the LAST '@' — that is how gosnowflake parses its
+    own DSN, and it is the only reading that survives real tokens: a PAT
+    is base64 and can contain '/' or '=', and a Snowflake login name is
+    often an email with an '@' of its own. Cutting at the first '/' or '?'
+    instead (the RFC 3986 authority) left those tokens unmasked. For a
+    `scheme://` URI the search stops at the query, so an '@' inside a
+    query parameter is not mistaken for credentials.
     """
     scheme, sep, rest = uri.partition("://")
     if not sep:
-        scheme, sep, rest = "", "", uri
-    cut = len(rest)
-    for ch in "/?#":
-        i = rest.find(ch)
-        if i != -1:
-            cut = min(cut, i)
-    return f"{scheme}{sep}", rest[:cut], rest[cut:], sep
+        scheme, rest = "", uri
+        at = rest.rfind("@")
+    else:
+        stops = [i for i in (rest.find("?"), rest.find("#")) if i != -1]
+        at = rest.rfind("@", 0, min(stops) if stops else len(rest))
+    if at == -1:
+        return f"{scheme}{sep}", None, rest
+    return f"{scheme}{sep}", rest[:at], rest[at + 1:]
+
+
+def _host_and_tail(after: str) -> tuple[str, str]:
+    cut = min([i for i in (after.find(c) for c in "/?#") if i != -1] or [len(after)])
+    return after[:cut], after[cut:]
 
 
 def _redact_query(tail: str) -> str:
@@ -87,8 +101,15 @@ def _libpq_password(dsn: str) -> str | None:
     return None
 
 
+# A libpq keyword/value DSN begins with `keyword=`. Merely containing '='
+# is not enough: a gosnowflake DSN whose PAT carries base64 '=' padding
+# (`ME:abc==@acct`) contains one too, and misreading it as libpq left the
+# token unmasked.
+_LIBPQ_HEAD_RE = re.compile(r"\s*[A-Za-z_]\w*\s*=")
+
+
 def _looks_libpq(uri: str) -> bool:
-    return "://" not in uri and "=" in uri
+    return "://" not in uri and bool(_LIBPQ_HEAD_RE.match(uri))
 
 
 def redact_uri(uri: str) -> str:
@@ -103,17 +124,13 @@ def redact_uri(uri: str) -> str:
     if _looks_libpq(uri):
         return _redact_libpq(uri)
 
-    prefix, authority, tail, _had_scheme = _split_authority(uri)
-    if "@" in authority:
-        # A Snowflake login name is frequently an email address and so
-        # contains an '@' of its own — the userinfo/host boundary is the
-        # LAST '@', not the first.
-        userinfo, _, host = authority.rpartition("@")
+    prefix, userinfo, after = _split_userinfo(uri)
+    head = ""
+    if userinfo is not None:
         user, colon, _password = userinfo.partition(":")
-        if colon:
-            userinfo = f"{user}:{MASK}"
-        authority = f"{userinfo}@{host}"
-    return f"{prefix}{authority}{_redact_query(tail)}"
+        head = f"{user}:{MASK}@" if colon else f"{userinfo}@"
+    host, tail = _host_and_tail(after)
+    return f"{prefix}{head}{host}{_redact_query(tail)}"
 
 
 def uri_password(uri: str) -> str | None:
@@ -123,12 +140,28 @@ def uri_password(uri: str) -> str | None:
         return None
     if _looks_libpq(uri):
         return _libpq_password(uri)
-    _prefix, authority, _tail, _had_scheme = _split_authority(uri)
-    if "@" not in authority:
+    _prefix, userinfo, _after = _split_userinfo(uri)
+    if userinfo is None:
         return None
-    userinfo, _, _host = authority.rpartition("@")
     _user, colon, password = userinfo.partition(":")
     return password if colon and password else None
+
+
+def _query_secrets(uri: str | None) -> list[str]:
+    """Credential-shaped query-param values (`?password=…`), which
+    `redact_uri` masks for display but `uri_password` does not return."""
+    if not uri or _looks_libpq(uri):
+        return []
+    _prefix, _userinfo, after = _split_userinfo(uri)
+    _path, sep, query = after.partition("?")
+    if not sep:
+        return []
+    out = []
+    for part in query.split("#", 1)[0].split("&"):
+        key, eq, value = part.partition("=")
+        if eq and value and SECRET_OPTION_RE.search(key):
+            out.append(value)
+    return out
 
 
 def profile_secrets(profile: "Profile") -> set[str]:
@@ -144,6 +177,8 @@ def profile_secrets(profile: "Profile") -> set[str]:
     add(uri_password(profile.uri))
     add(uri_password(profile.postgres_dsn))
     add(_libpq_password(profile.postgres_dsn) if profile.postgres_dsn else None)
+    for value in _query_secrets(profile.uri) + _query_secrets(profile.postgres_dsn):
+        add(value)
     for key, value in profile.options.items():
         if SECRET_OPTION_RE.search(key):
             add(value)
@@ -155,13 +190,34 @@ def profile_secrets(profile: "Profile") -> set[str]:
         # The key itself, not just the path: a driver error can quote a
         # statement, and a signing key that reaches an error string has
         # already left the machine.
-        try:
-            from .attest import load_private_key
-
-            add(load_private_key(profile)[1])
-        except Exception:
-            pass          # unreadable key is the caller's problem, not ours
+        add(_signing_secret(profile, signing))
     return secrets
+
+
+# Signing-key lookups that FAILED, so the scrub path does not retry them
+# on every config load: an unreachable keychain waits up to 15s per try.
+# Successes are cached in attest; this only remembers failures. Minting
+# does not consult it, so a real signing attempt still retries and
+# surfaces its own error.
+_UNREADABLE_SIGNING_KEYS: set[tuple] = set()
+
+
+def _signing_secret(profile: "Profile", signing) -> str | None:
+    ref = (profile.name, getattr(signing, "key_file", None),
+           getattr(signing, "key_env", None),
+           getattr(signing, "key_keychain", None))
+    if ref in _UNREADABLE_SIGNING_KEYS:
+        return None
+    try:
+        from .attest import load_private_key
+
+        return load_private_key(profile)[1]
+    except Exception:
+        # Only the keychain is slow; a file or env var is cheap to re-check
+        # and may legitimately appear later in the process.
+        if getattr(signing, "key_keychain", None):
+            _UNREADABLE_SIGNING_KEYS.add(ref)
+        return None                         # the caller's problem, not ours
 
 
 def scrub(text: str, secrets: Iterable[str]) -> str:

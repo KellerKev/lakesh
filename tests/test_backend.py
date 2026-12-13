@@ -310,3 +310,88 @@ def test_metadata_namespaces_are_cached():
     cat.list_namespaces = lambda *a: (calls.append(1), orig())[1]
     md.namespaces(); md.namespaces()
     assert len(calls) == 1
+
+
+# --------------------------------------------------------------------------
+# review findings: python backends and the deadline / sandbox
+
+def test_python_duckdb_backend_is_sandboxed_in_a_read_only_session(monkeypatch):
+    from lakesh import duck, guard
+
+    monkeypatch.delenv("LAKESH_ALLOW_LOCAL_FILES", raising=False)
+    monkeypatch.setattr(duck, "ALLOW_LOCAL_FILES", False)
+    guard.SESSION.reset_for_tests()
+    guard.SESSION.narrow("test")
+    try:
+        s = backend.open_session(_pyduck_profile())
+        with pytest.raises(Exception, match="(?i)disabled|permission"):
+            s.run("SELECT * FROM read_text('/etc/hosts')")
+        s.close()
+    finally:
+        guard.SESSION.reset_for_tests()
+
+
+def test_deadline_cancels_a_python_duckdb_query():
+    """python-duckdb's cursor() is a separate duplicate connection, so the
+    cancel has to reach the cursor — interrupting the parent did nothing
+    (a 1s deadline ran 75s)."""
+    import time
+    from lakesh.duck import QueryTimeout, deadline
+
+    s = backend.open_session(_pyduck_profile())
+    started = time.monotonic()
+    with pytest.raises(QueryTimeout):
+        with deadline(s, 0.5):
+            s.execute("SELECT sum(hash(a*b)) FROM range(200000000) t(a), "
+                      "range(50) u(b)").fetchall()
+    assert time.monotonic() - started < 5
+    s.close()
+
+
+class _RecordingConn:
+    def __init__(self):
+        self.statements = []
+
+    def cursor(self):
+        conn = self
+
+        class _Cur:
+            description = None
+
+            def execute(self, sql, *a):
+                conn.statements.append(sql)
+
+            def close(self):
+                pass
+        return _Cur()
+
+
+def test_arm_timeout_sets_the_sources_statement_timeout():
+    conn = _RecordingConn()
+    prof = Profile(name="s", type="python", backend="snowflake", dialect="snowflake")
+    s = backend.DBAPISession(conn, prof, dialect_name="snowflake")
+    assert s.arm_timeout(30) is True
+    assert conn.statements == ["ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 30"]
+
+
+def test_snowflake_subsecond_timeout_is_not_zero():
+    """Snowflake reads 0 as 'no timeout'."""
+    from lakesh import dialect
+
+    sql = dialect.timeout_sql(dialect._REGISTRY["snowflake"], 0.5)
+    assert sql.endswith("= 1")
+
+
+def test_cancel_prefers_snowflake_abort_query():
+    calls = []
+
+    class _Cur:
+        sfqid = "01ab"
+
+        def abort_query(self, qid):
+            calls.append(("abort", qid))
+
+    s = backend.DBAPISession(object(), _pyduck_profile(), dialect_name="duckdb")
+    s._active = _Cur()
+    s.cancel()
+    assert calls == [("abort", "01ab")]

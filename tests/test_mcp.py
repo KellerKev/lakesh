@@ -1241,3 +1241,94 @@ def test_metadata_search_respects_match_kind():
     assert rows == [("table", "analytics", "orders", None, None)]
     # match=table must not return column hits
     assert all(r[0] == "table" for r in rows)
+
+
+# --------------------------------------------------------------------------
+# review findings
+
+@pytest.fixture
+def py_duck_config(tmp_path, monkeypatch):
+    from lakesh import guard
+
+    p = tmp_path / "config.toml"
+    p.write_text("""
+default = "py"
+
+[profiles.py]
+type    = "python"
+backend = "duckdb"
+dialect = "duckdb"
+
+[profiles.py.options]
+database = ":memory:"
+
+[profiles.ro]
+uri       = "http://127.0.0.1:1/catalog"
+warehouse = "w"
+read_only = true
+
+[profiles.sf]
+type    = "python"
+backend = "snowflake"
+dialect = "snowflake"
+""")
+    monkeypatch.setenv("LAKESH_CONFIG", str(p))
+    monkeypatch.delenv("LAKESH_ALLOW_LOCAL_FILES", raising=False)
+    monkeypatch.delenv("LAKESH_READ_ONLY", raising=False)
+    monkeypatch.setattr(lakesh_duck, "ALLOW_LOCAL_FILES", False)
+    guard.SESSION.reset_for_tests()
+    yield p
+    guard.SESSION.reset_for_tests()
+
+
+def test_lit_refuses_a_backslash():
+    """Snowflake reads \\' as an escaped quote, so a doubled-quote literal
+    with a backslash in it ends early there and nowhere else."""
+    from lakesh.config import ConfigError
+
+    with pytest.raises(ConfigError, match="backslash"):
+        lakesh_mcp._lit("x\\' UNION SELECT 1 --")
+    assert lakesh_mcp._lit("it's") == "'it''s'"
+
+
+@pytest.mark.parametrize("tool", ["describe_table", "list_tables"])
+def test_metadata_tools_refuse_backslash_names_cleanly(py_duck_config, tool):
+    bad = "x\\' UNION SELECT 1,2,'YES',1 --"
+    kwargs = {"namespace": bad}
+    if tool == "describe_table":
+        kwargs["table"] = "t"
+    out = json.loads(getattr(lakesh_mcp, tool)(**kwargs))
+    assert "backslash" in out["error"]
+
+
+def test_session_status_honours_allow_local_files_env(py_duck_config, monkeypatch):
+    lakesh_mcp.set_read_only()
+    assert json.loads(lakesh_mcp.session_status())["sandbox"]["local_files_blocked"] is True
+    monkeypatch.setenv("LAKESH_ALLOW_LOCAL_FILES", "1")
+    assert json.loads(lakesh_mcp.session_status())["sandbox"]["local_files_blocked"] is False
+
+
+def test_session_status_counts_the_profiles_own_read_only(py_duck_config):
+    out = json.loads(lakesh_mcp.session_status(profile="ro"))
+    assert out["restriction"]["read_only"] is True
+
+
+def test_session_status_sandbox_not_applicable_to_remote_backends(py_duck_config, monkeypatch):
+    monkeypatch.setattr(lakesh_mcp, "_source_session", lambda name: {})
+    lakesh_mcp.set_read_only()
+    sb = json.loads(lakesh_mcp.session_status(profile="sf"))["sandbox"]
+    assert sb["local_files_blocked"] is None
+    assert "not applicable" in sb["skipped_because"]
+
+
+def test_paginate_follows_the_dialect():
+    """An engine registered as ANSI cannot be sent LIMIT…OFFSET; it pages
+    client-side instead."""
+    from lakesh.config import Profile
+
+    trino = Profile(name="t", type="adbc",
+                    driver="/opt/libadbc_driver_trino.so", uri="x")
+    assert lakesh_mcp._paginate("SELECT 1", 10, 20, trino) == ("SELECT 1", False)
+    duck = Profile(name="d", uri="u", warehouse="w")
+    sql, wrapped = lakesh_mcp._paginate("SELECT 1", 10, 20, duck)
+    assert wrapped and "LIMIT 11 OFFSET 20" in sql

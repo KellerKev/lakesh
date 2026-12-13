@@ -771,6 +771,17 @@ def _stage_profile(profile, config_path):
         raise typer.Exit(code=2)
 
 
+def _refuse_if_read_only(prof, verb: str) -> None:
+    """Stage writes honour the same restriction as SQL writes. `put` and
+    `rm` change what is staged, and the MCP tools already refuse them in a
+    read-only session — the CLI used to let them straight through."""
+    restriction = guard.SESSION.effective(prof)
+    if restriction.read_only:
+        payload = guard.refusal(restriction, verb)
+        err_console.print(f"[red]{payload['error']}[/red]")
+        raise typer.Exit(code=2)
+
+
 @stage_app.command("put")
 def stage_put(
     local: str = typer.Argument(..., help="Local file to upload."),
@@ -788,6 +799,7 @@ def stage_put(
     from . import staging
 
     prof = _stage_profile(profile, config_path)
+    _refuse_if_read_only(prof, "PUT")
     secrets = profile_secrets(prof)
     try:
         result = staging.upload(prof, local, target)
@@ -840,6 +852,7 @@ def stage_rm(
     from . import staging
 
     prof = _stage_profile(profile, config_path)
+    _refuse_if_read_only(prof, "REMOVE")
     try:
         result = staging.remove(prof, target)
     except staging.StagingError as e:
@@ -878,11 +891,7 @@ def stage_load(
     from . import staging
 
     prof = _stage_profile(profile, config_path)
-    restriction = guard.SESSION.effective(prof)
-    if restriction.read_only:
-        payload = guard.refusal(restriction, "COPY")
-        err_console.print(f"[red]{payload['error']}[/red]")
-        raise typer.Exit(code=2)
+    _refuse_if_read_only(prof, "COPY")
     try:
         result = staging.load(prof, table, target,
                               file_format=file_format or "", create=create)

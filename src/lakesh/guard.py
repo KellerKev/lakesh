@@ -134,7 +134,6 @@ _QUOTED_RE = r"""
 _DOLLAR_RE = r"| \$(\w*)\$.*?\$\1\$"
 
 _MASKABLE_RE = re.compile(_QUOTED_RE + _DOLLAR_RE, re.VERBOSE | re.DOTALL)
-_EXECUTABLE_RE = re.compile(_QUOTED_RE, re.VERBOSE | re.DOTALL)
 
 
 def strip_literals(sql: str, *, keep_bodies: bool = False) -> str:
@@ -152,8 +151,169 @@ def strip_literals(sql: str, *, keep_bodies: bool = False) -> str:
     `DELETE` inside `DO $$ BEGIN DELETE FROM t; END $$`, which is exactly
     how that statement used to pass the gate.
     """
-    pattern = _EXECUTABLE_RE if keep_bodies else _MASKABLE_RE
-    return pattern.sub(lambda m: " " * len(m.group()), sql)
+    if keep_bodies:
+        return _blank_code(sql, _GATE_LEXERS[0])
+    return _MASKABLE_RE.sub(lambda m: " " * len(m.group()), sql)
+
+
+# --------------------------------------------------------------------------
+# the gate's lexers
+#
+# The write gate must see a statement the way the ENGINE will. A single
+# regex cannot: engines disagree about where literals and comments end,
+# and every disagreement is a place to hide a statement. Measured cases:
+#
+#   SELECT $$ ' $$; DROP TABLE t; -- '
+#       a quote inside a dollar body opened a fake string that swallowed
+#       the DROP (the engine ends the body at the closing $$).
+#   SELECT 1 # 2; DROP TABLE t          (Postgres: # is XOR, not a comment)
+#   SELECT '\'' ; DROP TABLE t; --'     (Snowflake: \' is an escaped quote)
+#   SELECT 1 // '\n; DROP TABLE t; -- ' (Snowflake: // is a line comment)
+#   /* /* */ ' */ ; DROP TABLE t; -- '  (Postgres nests block comments)
+#
+# So the gate lexes the statement once per real engine family and refuses
+# if ANY reading shows a write. The engine's actual lexer is one of these,
+# so its view is always checked; the cost is a rare false refusal of an
+# odd-but-harmless read, which is the right direction for a safety gate.
+
+@dataclass(frozen=True)
+class _Lexer:
+    name: str
+    hash_comment: bool = False      # `#` line comment (MySQL, BigQuery)
+    slash_comment: bool = False     # `//` line comment (Snowflake)
+    nested_comments: bool = False   # /* /* */ */ nests (Postgres)
+    bs_single: bool = False         # backslash escapes inside '…'
+    bs_double: bool = False         # backslash escapes inside "…"
+    e_strings: bool = False         # E'…' backslash strings (Postgres, DuckDB)
+    dollar: str = "tagged"          # "tagged" ($tag$…$tag$) | "plain" ($$) | "none"
+
+
+_GATE_LEXERS = (
+    _Lexer("postgres", nested_comments=True, e_strings=True),
+    _Lexer("ansi", e_strings=True),
+    _Lexer("snowflake", slash_comment=True, bs_single=True, dollar="plain"),
+    _Lexer("mysql", hash_comment=True, bs_single=True, bs_double=True,
+           dollar="none"),
+)
+
+_TAGGED_DOLLAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$")
+_PLAIN_DOLLAR = re.compile(r"\$\$")
+
+
+def _quoted_end(sql: str, i: int, quote: str, backslash: bool) -> int:
+    """Index just past the literal opening at `sql[i]`, or -1 if it never
+    closes. A doubled quote is an escape in every dialect."""
+    n, j = len(sql), i + 1
+    while j < n:
+        ch = sql[j]
+        if backslash and ch == "\\":
+            j += 2
+            continue
+        if ch == quote:
+            if j + 1 < n and sql[j + 1] == quote:
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return -1
+
+
+def _comment_end(sql: str, i: int, nested: bool) -> int:
+    """Index just past the block comment opening at `sql[i]`, or -1."""
+    n, j, depth = len(sql), i + 2, 1
+    while j < n - 1:
+        pair = sql[j:j + 2]
+        if nested and pair == "/*":
+            depth += 1
+            j += 2
+        elif pair == "*/":
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
+def _word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_$"
+
+
+def _blank_code(sql: str, lx: _Lexer) -> str:
+    """`sql` as executable code under lexer `lx`: literals, quoted
+    identifiers and comments blanked, dollar-quoted bodies KEPT (they are
+    code to the write gate) and lexed on their own, so nothing inside a
+    body can reach past its closing tag. Length-preserving.
+
+    An unterminated literal or comment is left visible: the engine rejects
+    it, and showing more text can only make the gate stricter.
+    """
+    out = list(sql)
+    n, i = len(sql), 0
+
+    def blank(a: int, b: int) -> None:
+        out[a:b] = " " * (b - a)
+
+    while i < n:
+        c = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        prev_word = i > 0 and _word_char(sql[i - 1])
+        if (c == "-" and nxt == "-") or (lx.hash_comment and c == "#") \
+                or (lx.slash_comment and c == "/" and nxt == "/"):
+            j = sql.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+            continue
+        if c == "/" and nxt == "*":
+            j = _comment_end(sql, i, lx.nested_comments)
+            if j > 0:
+                blank(i, j)
+                i = j
+                continue
+        if c == "'" or (lx.e_strings and c in "eE" and nxt == "'" and not prev_word):
+            start = i if c == "'" else i + 1
+            j = _quoted_end(sql, start, "'", lx.bs_single or c != "'")
+            if j > 0:
+                blank(i, j)
+                i = j
+                continue
+        if c == '"':
+            j = _quoted_end(sql, i, '"', lx.bs_double)
+            if j > 0:
+                blank(i, j)
+                i = j
+                continue
+        if c == "`":
+            j = sql.find("`", i + 1)
+            if j > 0:
+                blank(i, j + 1)
+                i = j + 1
+                continue
+        if c == "$" and lx.dollar != "none" and not prev_word:
+            tag_re = _TAGGED_DOLLAR if lx.dollar == "tagged" else _PLAIN_DOLLAR
+            m = tag_re.match(sql, i)
+            if m:
+                close = sql.find(m.group(), m.end())
+                if close >= 0:
+                    out[m.end():close] = _blank_code(sql[m.end():close], lx)
+                    blank(i, m.end())
+                    blank(close, close + len(m.group()))
+                    i = close + len(m.group())
+                    continue
+        i += 1
+    return "".join(out)
+
+
+def _gate_views(sql: str) -> list[str]:
+    """The statement as each engine family would lex it, deduplicated."""
+    views: list[str] = []
+    for lx in _GATE_LEXERS:
+        v = _blank_code(sql, lx)
+        if v not in views:
+            views.append(v)
+    return views
 
 
 def _leads_like_read(sql: str) -> bool:
@@ -167,8 +327,10 @@ def _leads_like_read(sql: str) -> bool:
     Not sufficient on its own: `CALL` and `BEGIN` lead like reads and may
     not be, which is why `is_read_only` also consults `find_write`.
     """
-    cleaned = strip_literals(sql, keep_bodies=True).strip().lstrip("(")
-    return bool(_READ_ONLY_LEADING.match(cleaned))
+    return all(
+        _READ_ONLY_LEADING.match(view.strip().lstrip("("))
+        for view in _gate_views(sql)
+    )
 
 
 def is_read_only(sql: str) -> bool:
@@ -255,12 +417,29 @@ def find_write(sql: str) -> str | None:
 
     Runs over SQL whose literals and comments are blanked but whose
     dollar-quoted bodies are **kept**, so a write inside a procedure body
-    is still visible.
+    is still visible. Checked under every engine family's lexing rules —
+    see `_gate_views`.
     """
-    cleaned = strip_literals(sql, keep_bodies=True)
+    for cleaned in _gate_views(sql):
+        found = _find_write_in(sql, cleaned)
+        if found:
+            return found
+    return None
+
+
+# Words after which `INTO` is part of the write the scan already handles.
+_INTO_OWNERS = frozenset({"insert", "merge", "copy", "replace", "upsert"})
+
+
+def _find_write_in(sql: str, cleaned: str) -> str | None:
     prev: str | None = None
     for match in _WORD_RE.finditer(cleaned):
         word = match.group().lower()
+        if word == "into" and prev not in _INTO_OWNERS:
+            # `SELECT … INTO newtab` creates a table (Postgres), and
+            # `SELECT … INTO OUTFILE` writes a file (MySQL). A read has
+            # no INTO of its own.
+            return "SELECT INTO"
         if word not in _WRITE_KEYWORDS and word not in _CONDITIONAL_KEYWORDS:
             prev = word
             continue
@@ -288,12 +467,23 @@ def find_write(sql: str) -> str | None:
 _CLAUSE_OPENERS = frozenset({"do", "begin", "union"})
 
 
+# `EXPLAIN ANALYZE <stmt>` EXECUTES <stmt> to profile it (DuckDB and
+# Postgres alike), so a verb right after the ANALYZE (or ANALYZE VERBOSE)
+# modifier is the statement being run. Plain `EXPLAIN <stmt>` only plans.
+_EXPLAIN_MODIFIERS = frozenset({"analyze", "analyse", "verbose"})
+_EXPLAIN_ANALYZE = re.compile(r"\s*explain\s+analy[sz]e\b", re.IGNORECASE)
+
+
 def _starts_a_clause(cleaned: str, start: int, prev: str | None) -> bool:
     before = cleaned[:start].rstrip()
     if not before:
         return True                      # start of the statement
     if before[-1] in ";()":
         return True
+    if prev in _EXPLAIN_MODIFIERS:
+        statement = before[before.rfind(";") + 1:]
+        if _EXPLAIN_ANALYZE.match(statement):
+            return True
     return prev in _CLAUSE_OPENERS
 
 
@@ -345,9 +535,10 @@ def blocks_write(sql: str, dialect_name: str = "") -> str | None:
     found = find_write(sql)
     if found:
         return found
-    if not _leads_like_read(sql):
-        head = _WORD_RE.search(strip_literals(sql, keep_bodies=True))
-        return head.group().upper() if head else "statement"
+    for view in _gate_views(sql):
+        if not _READ_ONLY_LEADING.match(view.strip().lstrip("(")):
+            head = _WORD_RE.search(view)
+            return head.group().upper() if head else "statement"
     return _sqlglot_write(sql, dialect_name)
 
 
